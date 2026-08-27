@@ -130,6 +130,145 @@ def test_fixed_fractional_caps_position() -> None:
     assert (w.abs() <= 0.10 + 1e-9).all().all()
 
 
+def _flat_prices(tickers: list[str], n: int = 5) -> dict[str, pd.DataFrame]:
+    """Constant-price OHLCV frames for `tickers`, used by sizing/exposure tests."""
+    dates = pd.bdate_range("2020-01-01", periods=n)
+    return {
+        t: pd.DataFrame(
+            {"close": [100.0] * n, "open": [100.0] * n, "high": [101.0] * n,
+             "low": [99.0] * n, "volume": [1_000_000] * n},
+            index=dates,
+        )
+        for t in tickers
+    }
+
+
+@pytest.mark.parametrize(
+    ("n_tickers", "fixed_fraction", "target_gross"),
+    [
+        (2, 0.10, 1.0),   # gross 0.20 < cap -> clamp is a no-op
+        (20, 0.10, 1.0),  # gross 2.00 > cap -> clamp scales down to 1.0
+        (1, 0.50, 0.1),   # single position larger than the whole gross budget
+    ],
+)
+def test_fixed_fractional_respects_gross_cap(
+    n_tickers: int, fixed_fraction: float, target_gross: float
+) -> None:
+    """fixed_fractional must never exceed the gross budget (no unbounded leverage)."""
+    tickers = [f"T{i}" for i in range(n_tickers)]
+    prices = _flat_prices(tickers)
+    dates = prices[tickers[0]].index
+    sigs = pd.DataFrame({t: [1] * len(dates) for t in tickers}, index=dates, dtype=int)
+    cfg = PortfolioConfig(
+        position_sizing="fixed_fractional",
+        fixed_fraction=fixed_fraction,
+        target_gross_exposure=target_gross,
+    )
+    w = compute_weights(sigs, prices, cfg)
+    # Per-position weight never exceeds the fixed fraction...
+    assert (w.abs() <= fixed_fraction + 1e-9).all().all()
+    # ...and the whole book never exceeds the gross budget.
+    assert (w.abs().sum(axis=1) <= target_gross + 1e-9).all()
+
+
+def test_fixed_fractional_gross_clamp_scales_down_but_not_up() -> None:
+    """The gross rule is a clamp: a book under budget is left alone, not levered up."""
+    tickers = ["A", "B"]
+    prices = _flat_prices(tickers)
+    dates = prices["A"].index
+    sigs = pd.DataFrame({t: [1] * len(dates) for t in tickers}, index=dates, dtype=int)
+    cfg = PortfolioConfig(
+        position_sizing="fixed_fractional", fixed_fraction=0.10, target_gross_exposure=1.0
+    )
+    w = compute_weights(sigs, prices, cfg)
+    # gross is 0.20, well under the 1.0 budget -> weights untouched (NOT scaled to 0.5 each).
+    assert w["A"].iloc[0] == pytest.approx(0.10)
+    assert w.abs().sum(axis=1).iloc[0] == pytest.approx(0.20)
+
+
+def test_net_exposure_target_scales_long_book() -> None:
+    """target_net_exposure sets the net of a long-only book."""
+    tickers = ["A", "B", "C", "D"]
+    prices = _flat_prices(tickers)
+    dates = prices["A"].index
+    sigs = pd.DataFrame({t: [1] * len(dates) for t in tickers}, index=dates, dtype=int)
+    cfg = PortfolioConfig(target_net_exposure=0.5, target_gross_exposure=1.0)
+    w = compute_weights(sigs, prices, cfg)
+    # 4 equal longs scaled so net == 0.5; gross (0.5) is under the 1.0 cap.
+    assert w.sum(axis=1).iloc[0] == pytest.approx(0.5)
+    assert w["A"].iloc[0] == pytest.approx(0.125)
+
+
+def test_net_exposure_target_on_tilted_long_short_book() -> None:
+    """A long-tilted long/short book is scaled so its net hits the target."""
+    prices = _flat_prices(["A", "B", "C"])
+    dates = prices["A"].index
+    # 2 longs + 1 short -> raw net = +1, raw gross = 3.
+    sigs = pd.DataFrame(
+        {"A": [1] * len(dates), "B": [1] * len(dates), "C": [-1] * len(dates)},
+        index=dates, dtype=int,
+    )
+    cfg = PortfolioConfig(target_net_exposure=0.5, target_gross_exposure=10.0)
+    w = compute_weights(sigs, prices, cfg)
+    # net scale = 0.5 / 1 = 0.5 -> weights (0.5, 0.5, -0.5); net 0.5, gross 1.5 < 10.
+    assert w.sum(axis=1).iloc[0] == pytest.approx(0.5)
+    assert w.abs().sum(axis=1).iloc[0] == pytest.approx(1.5)
+
+
+def test_net_exposure_preserves_sign_of_short_book() -> None:
+    """An all-short book stays net-SHORT even against a positive target_net."""
+    prices = _flat_prices(["A", "B"])
+    dates = prices["A"].index
+    sigs = pd.DataFrame({t: [-1] * len(dates) for t in ["A", "B"]}, index=dates, dtype=int)
+    cfg = PortfolioConfig(target_net_exposure=1.0, target_gross_exposure=1.0)
+    w = compute_weights(sigs, prices, cfg)
+    # |net| == 1.0 but the sign is preserved: net is -1.0, not +1.0.
+    assert w.sum(axis=1).iloc[0] == pytest.approx(-1.0)
+    assert (w.iloc[0] < 0).all()
+
+
+def test_net_exposure_zero_net_book_left_untouched() -> None:
+    """A balanced long/short book has net 0; no scalar can change that, so skip."""
+    prices = _flat_prices(["A", "B"])
+    dates = prices["A"].index
+    sigs = pd.DataFrame(
+        {"A": [1] * len(dates), "B": [-1] * len(dates)}, index=dates, dtype=int
+    )
+    cfg = PortfolioConfig(target_net_exposure=1.0, target_gross_exposure=1.0)
+    w = compute_weights(sigs, prices, cfg)
+    # Net stays 0 (not NaN/inf); gross is clamped to the 1.0 budget.
+    assert w.sum(axis=1).iloc[0] == pytest.approx(0.0)
+    assert w.abs().sum(axis=1).iloc[0] == pytest.approx(1.0)
+
+
+def test_gross_cap_is_a_clamp_not_a_normalization() -> None:
+    """An under-budget book is never levered UP to meet target_gross."""
+    prices = _flat_prices(["A", "B"])
+    dates = prices["A"].index
+    sigs = pd.DataFrame({t: [1] * len(dates) for t in ["A", "B"]}, index=dates, dtype=int)
+    # net target 0.2 puts gross at 0.2, far below the 1.0 gross budget.
+    cfg = PortfolioConfig(target_net_exposure=0.2, target_gross_exposure=1.0)
+    w = compute_weights(sigs, prices, cfg)
+    assert w.abs().sum(axis=1).iloc[0] == pytest.approx(0.2)
+
+
+def test_gross_cap_binds_when_net_scaling_overshoots() -> None:
+    """When net scaling pushes gross past the budget, the gross clamp wins."""
+    prices = _flat_prices(["A", "B", "C"])
+    dates = prices["A"].index
+    # 2 longs + 1 short: raw net = 1, raw gross = 3.
+    sigs = pd.DataFrame(
+        {"A": [1] * len(dates), "B": [1] * len(dates), "C": [-1] * len(dates)},
+        index=dates, dtype=int,
+    )
+    cfg = PortfolioConfig(target_net_exposure=1.0, target_gross_exposure=1.0)
+    w = compute_weights(sigs, prices, cfg)
+    # Net scale = 1.0 -> gross 3.0, clamped by 1/3 -> gross exactly 1.0.
+    assert w.abs().sum(axis=1).iloc[0] == pytest.approx(1.0)
+    # Net is scaled down proportionally by the clamp; sign still long.
+    assert w.sum(axis=1).iloc[0] == pytest.approx(1.0 / 3.0)
+
+
 def test_rebalance_on_signal_holds_through() -> None:
     dates = pd.bdate_range("2020-01-01", periods=5)
     w = pd.DataFrame(

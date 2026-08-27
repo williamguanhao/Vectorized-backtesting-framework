@@ -37,54 +37,70 @@ def compute_weights(
     prices: dict[str, pd.DataFrame],
     config: PortfolioConfig,
 ) -> pd.DataFrame:
-    """Convert raw {-1, 0, +1} signals into target weights."""
+    """Convert raw {-1, 0, +1} signals into target weights.
+
+    Pipeline:
+    1. `max_positions` filter (keep top-N by |signal|).
+    2. Sizing transform (`equal_weight` / `vol_target` / `fixed_fractional`).
+    3. Net-exposure scaling to `target_net_exposure`, preserving the book's sign.
+       Skipped for `fixed_fractional` (its per-position fraction is an absolute
+       cap) and for rows whose net is exactly zero (a balanced long/short book).
+    4. Gross-exposure CLAMP at `target_gross_exposure` — scaled down only, never
+       up, so the gross budget is a hard leverage ceiling for every sizing mode.
+    """
     weights = signals.astype(float).copy()
     tickers = list(weights.columns)
 
-    # 1. Drop inactive positions from gross/net accounting; sum for normalization.
-    active = weights.abs() > 0
-    n_active = active.sum(axis=1)
-
-    # 2. Apply max_positions filter.
+    # 1. Apply max_positions filter: zero out all but the top-|signal| positions.
     if config.max_positions is not None:
-        # For each row, zero out all but the top-|signal| active positions.
         ranked = weights.abs().rank(axis=1, ascending=False, method="first")
         weights = weights.where(ranked <= config.max_positions, 0.0)
-        active = weights.abs() > 0
-        n_active = active.sum(axis=1)
 
-    # 3. Apply sizing transform.
-    if config.position_sizing == "vol_target":
-        # Inverse-vol scaling per ticker.
-        vol = pd.DataFrame(index=weights.index, columns=tickers, dtype=float)
-        for t in tickers:
-            vol[t] = _realized_vol(prices[t]["close"].reindex(weights.index))
-        inv_vol = 1.0 / vol.replace(0, np.nan)
-        weights = weights * inv_vol
-        weights = weights.fillna(0.0)
-    elif config.position_sizing == "fixed_fractional":
-        weights = weights.where(weights.abs() <= config.fixed_fraction, np.sign(weights) * config.fixed_fraction)
-
-    # Skip gross/net normalization when fixed_fractional caps were applied — the
-    # cap defines the absolute maximum per position and must not be violated.
+    # 2. Apply sizing transform.
     if config.position_sizing == "fixed_fractional":
-        return weights
+        # Each active position gets exactly `fixed_fraction` of capital, signed.
+        # No net scaling: the per-position fraction is an absolute cap, and
+        # scaling up to a net target would breach it.
+        weights = np.sign(weights) * config.fixed_fraction
+    else:
+        if config.position_sizing == "vol_target":
+            # Inverse-vol scaling per ticker.
+            vol = pd.DataFrame(index=weights.index, columns=tickers, dtype=float)
+            for t in tickers:
+                vol[t] = _realized_vol(prices[t]["close"].reindex(weights.index))
+            inv_vol = 1.0 / vol.replace(0, np.nan)
+            weights = weights * inv_vol
+            weights = weights.fillna(0.0)
+        # 3. Scale the book to hit the target NET exposure, preserving sign.
+        weights = _scale_to_net(weights, config.target_net_exposure)
 
-    # 4. Normalize to target_net and target_gross.
-    # Net exposure = sum(weights). Gross = sum(|w|).
-    net = weights.sum(axis=1)
+    # 4. Clamp gross exposure at target_gross_exposure (scale down only).
+    return _clamp_gross(weights, config.target_gross_exposure)
+
+
+def _scale_to_net(weights: pd.DataFrame, target_net: float) -> pd.DataFrame:
+    """Scale each row so its net exposure magnitude equals ``target_net``.
+
+    The row's original sign is preserved (a net-short book stays net-short).
+    Rows whose net is exactly zero (e.g. a balanced long/short book) are left
+    untouched, since no positive scalar can move a zero net to a non-zero one.
+    """
+    abs_net = weights.sum(axis=1).abs()
+    scale = (target_net / abs_net.where(abs_net > 0, 1.0)).where(abs_net > 0, 1.0)
+    return weights.mul(scale, axis=0)
+
+
+def _clamp_gross(weights: pd.DataFrame, target_gross: float) -> pd.DataFrame:
+    """Clamp each row's gross exposure at ``target_gross``.
+
+    This is a one-sided cap: rows above the target are scaled down, rows below
+    it are left alone. Using a clamp (rather than a two-sided normalization)
+    guarantees ``sum(|w|) <= target_gross`` for every row, which is what makes
+    the gross budget a real leverage limit.
+    """
     gross = weights.abs().sum(axis=1)
-
-    # Normalize net to target_net_exposure.
-    scale_net = np.where(net.abs() > 0, config.target_net_exposure / net.abs(), 1.0)
-    weights = weights.mul(scale_net, axis=0)
-
-    # Normalize gross to target_gross_exposure.
-    gross = weights.abs().sum(axis=1)
-    scale_gross = np.where(gross > 0, config.target_gross_exposure / gross, 1.0)
-    weights = weights.mul(scale_gross, axis=0)
-
-    return weights
+    scale = np.minimum(1.0, target_gross / gross.where(gross > 0, 1.0))
+    return weights.mul(scale, axis=0)
 
 
 def apply_rebalance_cadence(
