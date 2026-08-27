@@ -20,15 +20,19 @@ def _parquet_path(ticker: str, cache_dir: Path | str) -> Path:
     return Path(cache_dir) / f"{ticker}.parquet"
 
 
-def _is_stale(path: Path, today: pd.Timestamp) -> bool:
+def _is_stale(path: Path, today: pd.Timestamp, start: pd.Timestamp | None = None) -> bool:
     if not path.exists():
         return True
     df = pd.read_parquet(path)
     if df.empty:
         return True
+    # If the cache doesn't extend back far enough to cover the requested range,
+    # treat it as stale so we re-download the missing history.
+    if start is not None and pd.Timestamp(df.index.min()) > pd.Timestamp(start):
+        return True
     last = pd.Timestamp(df.index.max())
     # Stale if last bar is older than yesterday (we want at least up to T-1).
-    return last.normalize() < (today.normalize() - pd.Timedelta(days=1))
+    return bool(last.normalize() < (today.normalize() - pd.Timedelta(days=1)))
 
 
 def _yfinance_download(ticker: str, start: str, end: str) -> pd.DataFrame:
@@ -82,13 +86,15 @@ def load(
     if today is None:
         today = pd.Timestamp.today().normalize()
 
-    start_str = pd.Timestamp(start).strftime("%Y-%m-%d")
-    end_str = pd.Timestamp(end).strftime("%Y-%m-%d")
+    start_ts = pd.Timestamp(start)
+    end_ts = pd.Timestamp(end)
+    start_str = start_ts.strftime("%Y-%m-%d")
+    end_str = end_ts.strftime("%Y-%m-%d")
 
     out: dict[str, pd.DataFrame] = {}
     for ticker in tickers:
         path = _parquet_path(ticker, cache_dir)
-        if refresh or _is_stale(path, today):
+        if refresh or _is_stale(path, today, start=start_ts):
             try:
                 df = _download_with_retry(ticker, start_str, end_str)
                 if df.empty:
@@ -101,9 +107,19 @@ def load(
                 logger.warning("Skipping %s due to download failure: %s", ticker, e)
                 continue
         else:
-            out[ticker] = pd.read_parquet(path)
-    if not out:
+            df = pd.read_parquet(path)
+            out[ticker] = df
+    # Slice every loaded frame to the requested [start, end] window. This is
+    # load-bearing for downstream consumers that assume the returned data
+    # covers exactly the requested range.
+    sliced: dict[str, pd.DataFrame] = {}
+    for ticker, df in out.items():
+        if not df.empty:
+            sliced[ticker] = df.loc[(df.index >= start_ts) & (df.index <= end_ts)]
+        else:
+            sliced[ticker] = df
+    if not sliced:
         raise InsufficientDataError(
             f"No data could be loaded for any of {tickers}"
         )
-    return out
+    return sliced

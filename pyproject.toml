@@ -41,6 +41,10 @@ python_version = "3.11"
 warn_unused_ignores = true
 disallow_any_generics = true
 
+[[tool.mypy.overrides]]
+module = ["pandas", "yfinance", "pyarrow"]
+ignore_missing_imports = true
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
