@@ -1441,6 +1441,7 @@ def test_rebalance_daily() -> None:
 
 
 def test_rebalance_weekly() -> None:
+    # 2020-01-01 (Wed) starts ISO week 2020-W01; 2020-01-06 (Mon) starts W02.
     dates = pd.bdate_range("2020-01-01", periods=10)
     w = pd.DataFrame(
         {"A": [0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, -0.5, -0.5, -0.5],
@@ -1448,10 +1449,16 @@ def test_rebalance_weekly() -> None:
         index=dates,
     )
     out = apply_rebalance_cadence(w, dates, "weekly")
-    # Every 5 bars (one trading week), target resets.
+    # First week (idx 0-2): target = day 0's weight.
     assert out["A"].iloc[0] == pytest.approx(0.5)
-    assert out["A"].iloc[5] == pytest.approx(0.5)  # carried from day 0
-    assert out["B"].iloc[5] == pytest.approx(0.5)
+    assert out["A"].iloc[2] == pytest.approx(0.5)
+    # Second week (idx 3-7): target = last weight of week 1 (idx 2) = 0.0 for A.
+    assert out["A"].iloc[3] == pytest.approx(0.0)
+    assert out["A"].iloc[7] == pytest.approx(0.0)
+    assert out["B"].iloc[3] == pytest.approx(0.5)
+    # Third week (idx 8-9): target = last weight of week 2 (idx 7) = -0.5 for A.
+    assert out["A"].iloc[8] == pytest.approx(-0.5)
+    assert out["B"].iloc[8] == pytest.approx(0.0)
 ```
 
 **Step 2: Run tests to verify they fail**
@@ -1549,38 +1556,29 @@ def compute_weights(
 def apply_rebalance_cadence(
     weights: pd.DataFrame, dates: pd.DatetimeIndex, cadence: RebalanceCadence
 ) -> pd.DataFrame:
-    """Carry target weights forward on non-rebalance days."""
-    if cadence == "daily":
+    """Carry target weights forward on non-rebalance days.
+
+    Semantics:
+    - `on_signal`: target weight on each day is the raw signal-derived weight.
+      The engine only trades when the resulting target shares differ from current
+      shares (after price drift), so a stable signal produces no trades.
+    - `daily`: target weights carry forward unchanged (always rebalance to target).
+    - `weekly` / `monthly`: target at each bar equals the LAST weight from the
+      PREVIOUS ISO week / month. For the first period, target = day 0's weight.
+    """
+    if cadence in ("on_signal", "daily"):
         return weights.copy()
-    if cadence == "on_signal":
-        # Carry the last non-zero weight forward for each column.
-        out = weights.copy()
-        for col in out.columns:
-            last = 0.0
-            for i in range(len(out)):
-                v = out[col].iloc[i]
-                if v != 0.0:
-                    last = v
-                else:
-                    # Only zero out if the signal really flipped to 0 on this bar.
-                    # We treat the supplied weights as "target at next open"; a 0
-                    # means "exit at next open". Carry forward only non-zero.
-                    pass
-            # Forward-fill within each run of non-zeros.
-            mask = out[col] != 0
-            out[col] = out[col].where(mask | (mask.shift(1).fillna(False).cumsum() > 0), 0.0)
-            # Simpler: forward-fill non-zero values.
-            out[col] = out[col].replace(0.0, np.nan).ffill().fillna(0.0)
-        return out
-    if cadence in ("weekly", "monthly"):
-        # Group by ISO week or month-start; within each group, take the LAST weight.
-        grouped = weights.groupby(weights.index.to_period("W" if cadence == "weekly" else "M"))
-        # For each group, the last non-zero weight (or zero if all zero) is the target.
-        target = grouped.tail(1)
-        # Reindex to daily and forward-fill.
-        out = target.reindex(weights.index).ffill().fillna(0.0)
-        return out
-    raise ValueError(f"Unknown cadence: {cadence}")
+    period = "W" if cadence == "weekly" else "M"
+    periods = weights.index.to_period(period)
+    out = weights.copy()
+    prev_target = weights.iloc[0].copy()
+    current_period = periods[0]
+    for i in range(1, len(weights)):
+        if periods[i] != current_period:
+            prev_target = weights.iloc[i - 1].copy()
+            current_period = periods[i]
+        out.iloc[i] = prev_target
+    return out
 ```
 
 **Step 4: Run tests to verify they pass**
@@ -1923,9 +1921,10 @@ def test_engine_buy_hold_constant_price_no_pnl() -> None:
 
 def test_engine_position_count_matches_buy_hold() -> None:
     res = run(AllLong(), _constant_prices(), PortfolioConfig(), CostConfig(), RiskConfig())
-    # After entry, 100% equity in A.
+    # Bar 0 has no position because signals are lagged by one bar to avoid lookahead.
     nonzero = (res.positions != 0).sum(axis=1)
-    assert (nonzero >= 1).all()
+    assert nonzero.iloc[0] == 0
+    assert (nonzero.iloc[1:] >= 1).all()
 
 
 def test_engine_handles_short_signal() -> None:
@@ -2040,6 +2039,9 @@ def run(
     # 2. Target weights from signals + portfolio config.
     weights = compute_weights(signal_df, prices, portfolio_config)
     weights = apply_rebalance_cadence(weights, weights.index, portfolio_config.rebalance)
+    # Lag signals by one bar so a signal known at close[N] fills at open[N+1].
+    # This avoids lookahead: a strategy cannot act on data it hasn't seen yet.
+    weights = weights.shift(1).fillna(0.0)
 
     # 3. Initialize state.
     n_bars = len(weights)
@@ -3405,6 +3407,9 @@ import sys
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+import pandas as pd
 
 from backtester.benchmark import align_benchmark, get_benchmark_prices
 from backtester.constants import DEFAULT_BENCHMARK, DEFAULT_CACHE_DIR, DEFAULT_OUTPUT_DIR
