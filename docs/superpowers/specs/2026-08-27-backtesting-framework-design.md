@@ -163,7 +163,7 @@ class PortfolioConfig:
 **Sizing transforms (applied to raw target weights)**
 
 - `equal_weight` — each active signal gets `1/N` of `target_net_exposure`, scaled so gross = `target_gross_exposure`.
-- `vol_target` — rescale each position so contribution to portfolio vol is equal: weight ∝ `1 / realized_vol(window=20)` over a rolling 20-day window.
+- `vol_target` — rescale each position so its contribution to portfolio vol is proportional to `1 / realized_vol`, where `realized_vol` is the rolling 20-day annualized standard deviation of daily log returns of that ticker. Raw weight for ticker `i` becomes `raw_w_i / realized_vol_i`, then renormalized so sum = `target_net_exposure` and sum(|w|) = `target_gross_exposure`. The `target_vol` field is reserved for a future portfolio-vol targeting extension; v1 uses inverse-vol weighting only.
 - `fixed_fractional` — cap each position at `fixed_fraction` of equity; remaining capital stays cash.
 
 **Rebalancing**
@@ -216,6 +216,7 @@ class BacktestResult:
     weights: pd.DataFrame                # target weight per ticker per date (post-risk)
     trades: pd.DataFrame                 # entry/exit, ticker, shares, price, pnl, reason
     cash: pd.Series                      # cash balance over time
+    prices: dict[str, pd.DataFrame]      # OHLCV per ticker, indexed by date (same as input to run())
     signals: dict[str, pd.Series]        # raw signals for inspection
     benchmark_equity: pd.Series | None   # SPY buy-and-hold, normalized to same start
     metrics: MetricsReport               # computed post-run
@@ -235,21 +236,33 @@ def apply_risk_overlay(
     positions: pd.DataFrame,
     entry_prices: pd.DataFrame,
     trailing_highs: pd.DataFrame,
+    entry_bars: pd.DataFrame,            # bar index at which each position was opened (NaN if closed)
     equity: pd.Series,
     risk_config: RiskConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, bool]:
+    """Returns (modified_positions, modified_entry_prices, modified_trailing_highs, halt_flag)."""
+
+def update_entry_state(
+    positions: pd.DataFrame,
+    entry_prices: pd.DataFrame,
+    trailing_highs: pd.DataFrame,
+    prices: dict[str, pd.DataFrame],
+    current_bar: pd.Timestamp,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Returns (modified_positions, forced_exits[ticker, date, reason])."""
+    """Engine helper: for each open position, set entry_price if newly opened, and update trailing_high = max(trailing_high, high)."""
 ```
+
+**Engine state for risk**: the engine maintains `entry_prices` and `trailing_highs` DataFrames aligned to positions. When a new position is opened, `entry_price = open` of the fill bar. `trailing_high` is the running maximum of the ticker's `high` from entry bar through the current bar (inclusive). If a position is closed, that cell is reset to NaN.
 
 **Per-bar logic**
 
-1. For each open position:
-   - If `stop_loss_pct` set and `close / entry - 1 <= -stop_loss_pct` → force-close, reason=`stop_loss`.
-   - If `take_profit_pct` set and `close / entry - 1 >= take_profit_pct` → force-close, reason=`take_profit`.
+1. For each open position at current bar:
+   - If `stop_loss_pct` set and `close / entry_price - 1 <= -stop_loss_pct` → force-close, reason=`stop_loss`.
+   - If `take_profit_pct` set and `close / entry_price - 1 >= take_profit_pct` → force-close, reason=`take_profit`.
    - If `trailing_stop_pct` set and `close / trailing_high - 1 <= -trailing_stop_pct` → force-close, reason=`trailing_stop`.
 2. After fills, compute running peak of equity. If `(equity / peak - 1) <= -max_drawdown_pct`:
    - Flatten all positions to cash.
-   - Set a portfolio-level halt flag — engine refuses new entries until equity recovers to within `max_drawdown_pct / 2` of peak.
+   - Set a portfolio-level `halt_flag = True` — engine refuses new entries until equity recovers to within `max_drawdown_pct / 2` of peak.
 3. All forced exits recorded in `trades` DataFrame with their `reason`.
 
 ## Costs (`costs.py`)
@@ -365,13 +378,13 @@ class MonteCarloResult:
 
 **Algorithm**
 
-1. Compute per-position daily return series from `BacktestResult.positions` and `prices`.
+1. Compute per-position daily return series from `BacktestResult.positions` and `BacktestResult.prices`. For each ticker, daily return `r_i[t] = (close[t] / close[t-1]) - 1` over days when the position was held. Build a `daily_returns` matrix `(T x N)` of position returns.
 2. Estimate joint distribution per `method`.
 3. For each of `n_simulations`:
-   - Resample returns.
-   - Reconstruct portfolio equity from the original position schedule applied to resampled returns.
-   - Track equity path, max drawdown, per-path Sharpe.
-4. Aggregate to distributions; compute percentile bands; compute `probability_of_ruin`.
+   - Resample a return path of length `horizon_days` for each position.
+   - Reconstruct portfolio equity by applying resampled returns to the same dollar positions held on each bar in the original backtest, summed across positions, with cash earning 0.
+   - Track equity path, max drawdown, per-path Sharpe (annualized).
+4. Aggregate to distributions; compute 5/25/50/75/95 percentile bands across simulations; compute `probability_of_ruin = mean(final_equity < ruin_threshold * initial_capital)`.
 
 **Correlation handling**
 
