@@ -144,6 +144,7 @@ def run(
                 np.round(target_value / np.where(valid, opens[i], 1.0)).astype(int),
                 0,
             )
+            # share change of each ticker
             deltas = target_shares - prev_shares.astype(int)
         else:
             # Hold previous share count forward; no order flow this bar.
