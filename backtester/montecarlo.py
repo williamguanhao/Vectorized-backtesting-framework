@@ -125,15 +125,21 @@ def simulate(
     final_equity = equity_paths[:, -1]
     initial_capital = float(result.equity.iloc[0])
 
-    # Max drawdown per simulation.
-    peaks = np.maximum.accumulate(equity_paths, axis=1)
-    dd = equity_paths / peaks - 1.0
+    # Max drawdown per simulation. Suppress divide-by-zero warnings for paths
+    # whose peak is 0 (ruined immediately); treat those as -100% drawdown.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        peaks = np.maximum.accumulate(equity_paths, axis=1)
+        safe_peaks = np.where(peaks > 0, peaks, 1.0)
+        dd = equity_paths / safe_peaks - 1.0
+        # For paths whose peak was 0, force dd = -1 (total ruin).
+        dd = np.where(peaks > 0, dd, -1.0)
     max_dd = dd.min(axis=1)
 
-    # Sharpe per simulation (assuming rf=0).
-    daily_ret = (
-        np.diff(equity_paths, axis=1) / equity_paths[:, :-1]
-    )
+    # Sharpe per simulation (assuming rf=0). Replace zero divisors with 1 so
+    # the quotient is 0 (matching np.nan_to_num's behavior on the result).
+    with np.errstate(divide="ignore", invalid="ignore"):
+        safe_paths = np.where(equity_paths[:, :-1] != 0, equity_paths[:, :-1], 1.0)
+        daily_ret = np.diff(equity_paths, axis=1) / safe_paths
     daily_ret = np.nan_to_num(daily_ret, nan=0.0, posinf=0.0, neginf=0.0)
     mean_r = daily_ret.mean(axis=1)
     std_r = daily_ret.std(axis=1)
