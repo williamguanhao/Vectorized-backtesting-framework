@@ -131,8 +131,8 @@ def plot_charts(
     axes[1].set_title("Drawdown (%)")
     axes[1].grid(True, alpha=0.3)
 
-    daily_ret = equity.pct_change().fillna(0.0)
-    monthly = (1 + daily_ret).resample("M").prod() - 1
+    daily_ret = equity.pct_change(fill_method=None).fillna(0.0)
+    monthly = (1 + daily_ret).resample("ME").prod() - 1
     monthly_by_year_month = pd.DataFrame(
         {
             "year": monthly.index.year,

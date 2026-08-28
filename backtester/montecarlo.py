@@ -145,12 +145,8 @@ def simulate(
 
     prob_ruin = float(np.mean(final_equity < ruin_threshold * initial_capital))
 
-    # Empirical correlation from MVN paths (or any method).
-    if method == "multivariate_normal":
-        flat = paths.reshape(-1, A)
-    else:
-        # Use first-simulation paths for a sample correlation.
-        flat = paths.reshape(-1, A)
+    # Empirical correlation: pool across all simulations for a stable estimate.
+    flat = paths.reshape(-1, A)
     corr = np.corrcoef(flat, rowvar=False)
     if corr.ndim == 0:
         corr = np.array([[1.0]])

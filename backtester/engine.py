@@ -184,9 +184,11 @@ def run(
                     target_shares[j] = int(prev_shares[j]) + affordable
                 else:
                     target_shares[j] = int(prev_shares[j]) - affordable
-                delta = target_shares[j] - int(prev_shares[j])
-                shares_delta = abs(int(delta))
-                cost = shares_delta * fill_price + commission
+            # Recompute delta AFTER any affordable-cash clipping so the trade_log
+            # reflects the actual fill, not the original target.
+            delta = int(target_shares[j]) - int(prev_shares[j])
+            shares_delta = abs(int(delta))
+            cost = shares_delta * fill_price + commission
             cash[i] -= cost
             action = "buy" if int(delta) > 0 else "sell"
             trade_log.append(

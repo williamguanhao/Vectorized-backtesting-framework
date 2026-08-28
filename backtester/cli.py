@@ -52,28 +52,6 @@ def _parse_kv_params(items: list[str]) -> dict[str, str]:
     return out
 
 
-def _coerce_params(kv: dict[str, str], types: dict[str, type]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in kv.items():
-        if k in types:
-            t = types[k]
-            try:
-                out[k] = t(v)
-            except (ValueError, TypeError):
-                out[k] = v
-        else:
-            # Try common coercions in order.
-            for t in (int, float):
-                try:
-                    out[k] = t(v)
-                    break
-                except ValueError:
-                    continue
-            else:
-                out[k] = v
-    return out
-
-
 def _make_portfolio_config(args: argparse.Namespace) -> PortfolioConfig:
     kw: dict[str, Any] = {"initial_capital": args.capital, "position_sizing": args.sizing}
     if args.target_vol is not None:

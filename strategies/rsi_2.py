@@ -1,6 +1,7 @@
 """RSI-2 mean reversion (Connors-style)."""
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
 from backtester.strategy import Strategy
@@ -10,8 +11,12 @@ def _rsi(close: pd.Series, window: int) -> pd.Series:
     delta = close.diff()
     gain = delta.clip(lower=0).rolling(window).mean()
     loss = (-delta.clip(upper=0)).rolling(window).mean()
-    rs = gain / loss.replace(0, pd.NA)
-    rsi = 100 - (100 / (1 + rs))
+    # Avoid `loss.replace(0, pd.NA)` (which forces object dtype and triggers
+    # a fillna downcasting FutureWarning). Use np.nan instead and clip the
+    # resulting RS to keep the result a clean float64 Series.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rs = np.where(loss > 0, gain / loss, np.nan)
+    rsi = pd.Series(100 - (100 / (1 + rs)), index=close.index)
     return rsi.fillna(50.0)
 
 

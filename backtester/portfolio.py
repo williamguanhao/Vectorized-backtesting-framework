@@ -118,7 +118,7 @@ def apply_rebalance_cadence(
     """
     if cadence in ("on_signal", "daily"):
         return weights.copy()
-    period = "W" if cadence == "weekly" else "M"
+    period = "W" if cadence == "weekly" else "ME"
     periods = weights.index.to_period(period)
     out = weights.copy()
     prev_target = weights.iloc[0].copy()
