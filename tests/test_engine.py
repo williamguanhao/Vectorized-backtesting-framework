@@ -1,6 +1,7 @@
 """Tests for the vectorized multi-symbol backtest engine."""
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -160,3 +161,40 @@ def test_engine_does_not_rebalance_on_price_drift() -> None:
         f"{res.trades.to_dict('records')}"
     )
     assert res.trades.iloc[0]["side"] == "buy"
+
+
+def test_engine_handles_mixed_long_short_without_cash_runaway() -> None:
+    """Regression test for the cash-accounting bug: a strategy producing mixed
+    long and short signals (like SMA cross) must NOT drive cash hugely negative.
+
+    Bug history: a previous engine version debited cash for both buys and sells,
+    so a single sell/short leg subtracted proceeds from cash instead of adding
+    them. After a few signal flips, cash ran to negative trillions and shares
+    exploded to int64.MAX, producing an OverflowError.
+    """
+    from backtester.data import load
+    from strategies.sma_cross import SMACross
+
+    prices = load(["AAPL", "MSFT", "GOOG"], "2010-01-01", "2024-12-31")
+    result = run(SMACross(20, 50), prices, PortfolioConfig(), CostConfig(), RiskConfig())
+
+    # No NaN / inf.
+    assert not result.equity.isna().any(), "Equity contains NaN"
+    assert not np.isinf(result.equity).any(), "Equity contains inf"
+    assert not result.cash.isna().any(), "Cash contains NaN"
+    assert not np.isinf(result.cash).any(), "Cash contains inf"
+
+    # No run-away share counts (would happen if NaN cascaded through int casts).
+    assert result.positions.abs().max().max() < 1e9, (
+        f"Shares exploded to {result.positions.abs().max().max()} — likely int-overflow"
+    )
+
+    # Equity stays finite and within reasonable bounds of the initial capital
+    # (no leverage beyond what portfolio config allows; gross=1.0 default).
+    assert (result.equity > 0).all(), "Equity went non-positive — cash accounting is wrong"
+    # Cumulative cash flow should not exceed ~2x initial_capital in magnitude
+    # for default gross=1.0 leverage. Real-world backtests can lose everything
+    # but should not magically gain millions in one bar.
+    assert result.cash.abs().max() < 1e8, (
+        f"Cash magnitude blew up: {result.cash.abs().max()} — sells not crediting proceeds"
+    )

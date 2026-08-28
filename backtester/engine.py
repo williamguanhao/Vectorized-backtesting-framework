@@ -58,10 +58,11 @@ def run(
     1. Signals -> validate -> weight frame via ``compute_weights`` and
        ``apply_rebalance_cadence``.
     2. Lag weights by one bar (``weights.shift(1).fillna(0.0)``) so a signal
-       known at close[N] fills at open[N+1]. This is the no-lookahead guard
-       called out in the plan's self-review.
-    3. Walk each bar at the open: compute target shares from weights,
-       execute non-zero deltas at open with commission + slippage, update
+       known at close[N] fills at open[N+1]. This is the no-lookahead guard.
+    3. Walk each bar at the open: carry cash forward, compute target shares
+       from weights relative to portfolio value at today's open, execute
+       non-zero deltas at open with commission + slippage (buys debit cash,
+       sells credit cash regardless of long-close or short-open), update
        entry / trailing high / trailing low state, accrue short borrow,
        mark-to-close equity, then apply risk overlay to flatten any position
        whose stop / take-profit / trailing-stop / max-drawdown rule fired.
@@ -106,55 +107,41 @@ def run(
     highs = aligned("high")
     lows = aligned("low")
 
-    # Pre-allocated columns for risk overlay's DataFrame inputs.
     dates = weights.index
 
     # 4. Walk bars.
     for i in range(n_bars):
+        # State carried from previous bar.
         prev_shares = shares[i - 1].copy() if i > 0 else np.zeros(len(tickers))
         prev_cash = cash[i - 1] if i > 0 else portfolio_config.initial_capital
-        prev_total_equity = prev_cash + float(
-            (prev_shares * (closes[i - 1] if i > 0 else opens[i])).sum()
-        )
 
-        # Cash carryover: prev_cash + intra-bar share P&L (close[i] - open[i]).
-        # We deliberately do NOT re-deploy the full mark-to-market (which would
-        # count held shares' value as deployable cash every bar). With constant
-        # prices, intra-bar P&L is zero, so cash stays at the post-fill level
-        # and a stable target weight produces no subsequent trades — i.e. true
-        # buy-and-hold semantics rather than a perpetual rebalance spiral.
-        intra_pnl = float((prev_shares * (closes[i] - opens[i])).sum())
-        cash[i] = prev_cash + intra_pnl
+        # Portfolio value at the OPEN of bar i: prev cash + market value of
+        # positions we already hold at today's open. This is the budget we
+        # use to size new orders. Holding positions do NOT add to deployable
+        # cash; only the open value of held shares is included.
+        portfolio_value_at_open = prev_cash + float((prev_shares * opens[i]).sum())
 
-        # Halted: positions frozen, no new orders.
+        # Start-of-bar cash; trades will modify it during this iteration.
+        cash[i] = prev_cash
+
+        # Halted: positions frozen, no new orders. Mark to close for equity.
         if halt:
-            cash[i] = prev_cash + float((prev_shares * (closes[i] - opens[i])).sum())
             shares[i] = prev_shares
             equity[i] = cash[i] + float((prev_shares * closes[i]).sum())
             continue
 
-        # Determine target shares from weights relative to the previous bar's
-        # total equity (close-of-prev-bar). This view lets the engine read a
-        # position's current weight without re-counting held shares as cash.
-        #
-        # Rebalance gate: only re-trade when the target weight vector changed
-        # between bars. Without this gate, non-constant prices would mark
-        # previously held shares as deployable equity, the target-share math
-        # would re-compute a different round-number of shares, and the engine
-        # would churn positions every bar even though the strategy didn't
-        # change its view. With a stable signal we hold the prior share count
-        # forward — true buy-and-hold semantics.
+        # Determine target shares from weights.
         target_weights = weights.iloc[i].to_numpy()
         prev_target_weights = (
             weights.iloc[i - 1].to_numpy() if i > 0 else np.zeros(len(tickers))
         )
         weights_changed = not np.allclose(target_weights, prev_target_weights)
         if weights_changed:
-            target_value = target_weights * prev_total_equity
+            target_value = target_weights * portfolio_value_at_open
             valid = opens[i] > 0
             target_shares = np.where(
                 valid,
-                np.where(valid, np.round(target_value / np.where(valid, opens[i], 1.0)), 0).astype(int),
+                np.round(target_value / np.where(valid, opens[i], 1.0)).astype(int),
                 0,
             )
             deltas = target_shares - prev_shares.astype(int)
@@ -169,43 +156,69 @@ def run(
             if delta_int == 0:
                 continue
             side: Literal["buy", "sell"] = "buy" if delta_int > 0 else "sell"
-            fill_price, commission = apply_costs(
-                abs(delta_int), side, float(opens[i, j]), cost_config
-            )
-            shares_delta = abs(delta_int)
-            cost = shares_delta * fill_price + commission
-            if cash[i] < cost and side == "buy":
-                # Insufficient cash — buy what we can.
-                affordable = max(int((cash[i] - commission) // fill_price), 0)
-                if affordable <= 0:
-                    target_shares[j] = int(prev_shares[j])
-                    continue
-                if side == "buy":
-                    target_shares[j] = int(prev_shares[j]) + affordable
-                else:
-                    target_shares[j] = int(prev_shares[j]) - affordable
-            # Recompute delta AFTER any affordable-cash clipping so the trade_log
-            # reflects the actual fill, not the original target.
-            delta = int(target_shares[j]) - int(prev_shares[j])
-            shares_delta = abs(int(delta))
-            cost = shares_delta * fill_price + commission
-            cash[i] -= cost
-            action = "buy" if int(delta) > 0 else "sell"
-            trade_log.append(
-                {
-                    "date": dates[i],
-                    "ticker": tickers[j],
-                    "shares": int(delta),
-                    "side": action,
-                    "fill_price": float(fill_price),
-                    "commission": float(commission),
-                    "reason": "signal",
-                }
-            )
+            prev_shares_j = int(prev_shares[j])
 
-        # Set current shares (re-cast after any affordable-shares adjustments).
-        current_shares = target_shares.astype(int)
-        shares[i] = current_shares.astype(float)
+            if side == "buy":
+                # Clipped by available cash; never buy more than we can pay.
+                # Iteratively account for commission: cost = shares * fill + comm.
+                # Use a quick estimate; if it overflows cash, retry clipped.
+                fill_price, commission = apply_costs(
+                    abs(delta_int), side, float(opens[i, j]), cost_config
+                )
+                target_shares_for_buy = delta_int
+                if cash[i] < target_shares_for_buy * fill_price + commission:
+                    # Solve: shares * fill + commission <= cash; shares integer.
+                    affordable = int(
+                        max((cash[i] - commission) // fill_price, 0)
+                    )
+                    if affordable <= 0:
+                        # Can't afford even one share — keep current position.
+                        target_shares[j] = prev_shares_j
+                        continue
+                    target_shares_for_buy = affordable
+                    fill_price, commission = apply_costs(
+                        target_shares_for_buy, side, float(opens[i, j]), cost_config
+                    )
+                cash[i] -= target_shares_for_buy * fill_price + commission
+                new_shares_j = prev_shares_j + target_shares_for_buy
+                target_shares[j] = new_shares_j
+                trade_log.append(
+                    {
+                        "date": dates[i],
+                        "ticker": tickers[j],
+                        "shares": int(target_shares_for_buy),
+                        "side": "buy",
+                        "fill_price": float(fill_price),
+                        "commission": float(commission),
+                        "reason": "signal",
+                    }
+                )
+            else:
+                # Sell (close long OR open short): always credit cash with
+                # proceeds. Short positions become negative share counts and
+                # borrow is accrued daily in the next block.
+                target_shares_for_sell = abs(delta_int)
+                fill_price, commission = apply_costs(
+                    target_shares_for_sell, side, float(opens[i, j]), cost_config
+                )
+                cash[i] += target_shares_for_sell * fill_price - commission
+                new_shares_j = prev_shares_j - target_shares_for_sell
+                target_shares[j] = new_shares_j
+                trade_log.append(
+                    {
+                        "date": dates[i],
+                        "ticker": tickers[j],
+                        "shares": int(-target_shares_for_sell),
+                        "side": "sell",
+                        "fill_price": float(fill_price),
+                        "commission": float(commission),
+                        "reason": "signal",
+                    }
+                )
+
+        # Set current shares for this bar.
+        current_shares = target_shares.astype(float)
+        shares[i] = current_shares
 
         # Update entry / trailing-high / trailing-low state.
         high_today = pd.Series({tickers[j]: float(highs[i, j]) for j in range(len(tickers))})
@@ -257,13 +270,20 @@ def run(
                 exit_price = float(closes[i, j])
                 ep = entry_prices[i, j]
                 pnl = 0.0 if pd.isna(ep) else (exit_price - float(ep)) * int(current_shares[j])
-                cash[i] += int(current_shares[j]) * exit_price
+                # Credit/debit cash for the closure at today's close.
+                # For longs: sell the held shares (credit cash).
+                # For shorts: buy to cover the short (debit cash).
+                cs = int(current_shares[j])
+                if cs > 0:
+                    cash[i] += cs * exit_price
+                else:
+                    cash[i] -= (-cs) * exit_price
                 trade_log.append(
                     {
                         "date": dates[i],
                         "ticker": tickers[j],
-                        "shares": int(-current_shares[j]),
-                        "side": "sell" if current_shares[j] > 0 else "buy",
+                        "shares": int(-cs),
+                        "side": "sell" if cs > 0 else "buy",
                         "fill_price": float(exit_price),
                         "commission": 0.0,
                         "reason": str(r),
