@@ -17,7 +17,7 @@ from backtester.constants import DEFAULT_OUTPUT_DIR
 if TYPE_CHECKING:
     from backtester.engine import BacktestResult
     from backtester.metrics import MetricsReport
-    from backtester.montecarlo import MonteCarloResult
+    from backtester.montecarlo import MonteCarloResult  # type: ignore[import-untyped]
 
 
 def print_summary(result: "BacktestResult", metrics: "MetricsReport") -> None:
@@ -78,7 +78,7 @@ def save_json(
         output_path = Path(DEFAULT_OUTPUT_DIR) / f"{result.strategy_name}.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    payload: dict = {
+    payload: dict[str, object] = {
         "strategy_name": result.strategy_name,
         "params": result.params,
         "period": {"start": str(result.period[0].date()), "end": str(result.period[1].date())},
