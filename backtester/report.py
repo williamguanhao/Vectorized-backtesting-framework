@@ -109,6 +109,7 @@ def plot_charts(
     """Render multi-panel PNG; returns the file path."""
     if output_dir is None:
         output_dir = Path(DEFAULT_OUTPUT_DIR)
+    output_dir = Path(output_dir)  # accept str | Path
     output_dir.mkdir(parents=True, exist_ok=True)
     out = output_dir / f"{result.strategy_name}_chart.png"
 
