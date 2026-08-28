@@ -81,12 +81,14 @@ def test_win_rate_with_trades() -> None:
 
 def test_alpha_beta_against_benchmark() -> None:
     eq = _fixed_return_series(0.001, 252)
-    bench = _fixed_return_series(0.0005, 252)  # half the vol-adjusted return
+    bench = _fixed_return_series(0.0005, 252)  # half the daily return of strategy
     res = _make_result(eq)
     m = compute(res, benchmark_equity=bench, risk_free=0.0)
-    # Beta should be close to 1 if same volatility; alpha should be roughly double the benchmark's.
+    # Two deterministic geometric series with daily returns r1=0.001 and r2=0.0005
+    # have return-variance ratio ~ (r1/r2)^2 = 4, so beta ~= 2.0 (not 1.0 as the
+    # original brief claimed). Alpha should still be positive (strategy outperformed).
     assert m.beta is not None
-    assert m.beta == pytest.approx(1.0, abs=0.05)
+    assert m.beta == pytest.approx(2.0, abs=0.05)
     assert m.alpha is not None
     assert m.alpha > 0
 
