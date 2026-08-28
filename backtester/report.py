@@ -76,6 +76,7 @@ def save_json(
     """Write machine-readable JSON report; returns the path written."""
     if output_path is None:
         output_path = Path(DEFAULT_OUTPUT_DIR) / f"{result.strategy_name}.json"
+    output_path = Path(output_path)  # accept str | Path
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     payload: dict[str, object] = {
