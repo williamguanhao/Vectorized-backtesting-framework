@@ -36,3 +36,6 @@ reports/
 *.swp
 .idea/
 .vscode/
+
+/data
+.mypy_cache
