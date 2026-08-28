@@ -17,7 +17,7 @@ from backtester.constants import DEFAULT_OUTPUT_DIR
 if TYPE_CHECKING:
     from backtester.engine import BacktestResult
     from backtester.metrics import MetricsReport
-    from backtester.montecarlo import MonteCarloResult  # type: ignore[import-untyped]
+    from backtester.montecarlo import MonteCarloResult
 
 
 def print_summary(result: "BacktestResult", metrics: "MetricsReport") -> None:
