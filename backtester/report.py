@@ -77,6 +77,9 @@ def save_json(
     if output_path is None:
         output_path = Path(DEFAULT_OUTPUT_DIR) / f"{result.strategy_name}.json"
     output_path = Path(output_path)  # accept str | Path
+    # If the user passed a directory (no .json suffix), append the default filename.
+    if output_path.suffix == "":
+        output_path = output_path / f"{result.strategy_name}.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     payload: dict[str, object] = {
