@@ -136,15 +136,32 @@ def run(
         # Determine target shares from weights relative to the previous bar's
         # total equity (close-of-prev-bar). This view lets the engine read a
         # position's current weight without re-counting held shares as cash.
+        #
+        # Rebalance gate: only re-trade when the target weight vector changed
+        # between bars. Without this gate, non-constant prices would mark
+        # previously held shares as deployable equity, the target-share math
+        # would re-compute a different round-number of shares, and the engine
+        # would churn positions every bar even though the strategy didn't
+        # change its view. With a stable signal we hold the prior share count
+        # forward — true buy-and-hold semantics.
         target_weights = weights.iloc[i].to_numpy()
-        target_value = target_weights * prev_total_equity
-        valid = opens[i] > 0
-        target_shares = np.where(
-            valid,
-            np.where(valid, np.round(target_value / np.where(valid, opens[i], 1.0)), 0).astype(int),
-            0,
+        prev_target_weights = (
+            weights.iloc[i - 1].to_numpy() if i > 0 else np.zeros(len(tickers))
         )
-        deltas = target_shares - prev_shares.astype(int)
+        weights_changed = not np.allclose(target_weights, prev_target_weights)
+        if weights_changed:
+            target_value = target_weights * prev_total_equity
+            valid = opens[i] > 0
+            target_shares = np.where(
+                valid,
+                np.where(valid, np.round(target_value / np.where(valid, opens[i], 1.0)), 0).astype(int),
+                0,
+            )
+            deltas = target_shares - prev_shares.astype(int)
+        else:
+            # Hold previous share count forward; no order flow this bar.
+            target_shares = prev_shares.astype(int)
+            deltas = np.zeros(len(tickers), dtype=int)
 
         # Execute each non-zero delta at today's open.
         for j, delta in enumerate(deltas):

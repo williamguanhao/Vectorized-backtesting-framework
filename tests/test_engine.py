@@ -108,3 +108,55 @@ def test_engine_commission_reduces_equity() -> None:
     # pytest.approx does not support `<` as the right operand in pytest 9; compare
     # numerically with a small tolerance to preserve the brief's intent.
     assert res.equity.iloc[-1] < cfg_pf.initial_capital + 1e-6
+
+
+def test_engine_does_not_rebalance_on_price_drift() -> None:
+    """On a non-constant price series the target weight for AllLong is stable
+    after entry, so the engine must hold the initial share count forward
+    rather than churn positions every bar to chase a drift-induced target.
+    """
+    n = 50
+    dates = pd.bdate_range("2020-01-01", periods=n)
+    # Strictly rising prices — a stable AllLong target weight produces
+    # different share counts if the engine rebalances on every bar.
+    base = 100.0
+    opens = [base + i for i in range(n)]
+    closes = [base + i + 0.5 for i in range(n)]
+    highs = [c + 0.5 for c in closes]
+    lows = [o - 0.5 for o in opens]
+    df = pd.DataFrame(
+        {
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+            "volume": [1_000_000] * n,
+        },
+        index=dates,
+    )
+    prices = {"A": df}
+
+    res = run(
+        AllLong(),
+        prices,
+        PortfolioConfig(initial_capital=10_000.0),
+        CostConfig(),
+        RiskConfig(),
+    )
+
+    # Identify the post-entry bars (anything after bar 0, which is empty due
+    # to the one-bar signal lag). All post-entry bars must carry the same
+    # share count — no per-bar rebalancing.
+    post_entry_positions = res.positions.iloc[1:]
+    entry_shares = int(post_entry_positions.iloc[0, 0])
+    assert entry_shares > 0, "AllLong should enter a long position after bar 0"
+    assert (
+        post_entry_positions.iloc[:, 0] == entry_shares
+    ).all(), "Share count must remain constant across rising-price bars"
+
+    # No additional trades beyond the single initial entry trade.
+    assert len(res.trades) == 1, (
+        f"Expected a single entry trade, got {len(res.trades)}: "
+        f"{res.trades.to_dict('records')}"
+    )
+    assert res.trades.iloc[0]["side"] == "buy"
