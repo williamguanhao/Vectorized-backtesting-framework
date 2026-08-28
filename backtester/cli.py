@@ -53,32 +53,37 @@ def _parse_kv_params(items: list[str]) -> dict[str, str]:
 
 
 def _make_portfolio_config(args: argparse.Namespace) -> PortfolioConfig:
-    kw: dict[str, Any] = {"initial_capital": args.capital, "position_sizing": args.sizing}
-    if args.target_vol is not None:
+    # Use getattr with sensible defaults so this helper works for any subcommand,
+    # even ones (like `simulate`) that don't expose the full set of sizing knobs.
+    kw: dict[str, Any] = {
+        "initial_capital": getattr(args, "capital", 100_000.0),
+        "position_sizing": getattr(args, "sizing", "equal_weight"),
+        "target_gross_exposure": getattr(args, "gross", 1.0),
+        "target_net_exposure": getattr(args, "net", 1.0),
+        "rebalance": getattr(args, "rebalance", "on_signal"),
+    }
+    if getattr(args, "target_vol", None) is not None:
         kw["target_vol"] = args.target_vol
-    if args.fixed_fraction is not None:
+    if getattr(args, "fixed_fraction", None) is not None:
         kw["fixed_fraction"] = args.fixed_fraction
-    if args.max_positions is not None:
+    if getattr(args, "max_positions", None) is not None:
         kw["max_positions"] = args.max_positions
-    kw["target_gross_exposure"] = args.gross
-    kw["target_net_exposure"] = args.net
-    kw["rebalance"] = args.rebalance
     return PortfolioConfig(**kw)
 
 
 def _make_cost_config(args: argparse.Namespace) -> CostConfig:
     return CostConfig(
-        commission_per_share=args.commission,
-        slippage_pct=args.slippage,
-        borrow_rate_annual=args.borrow,
+        commission_per_share=getattr(args, "commission", 0.0),
+        slippage_pct=getattr(args, "slippage", 0.0),
+        borrow_rate_annual=getattr(args, "borrow", 0.0),
     )
 
 
 def _make_risk_config(args: argparse.Namespace) -> RiskConfig:
     return RiskConfig(
-        stop_loss_pct=args.stop_loss,
-        take_profit_pct=args.take_profit,
-        max_drawdown_pct=args.max_drawdown,
+        stop_loss_pct=getattr(args, "stop_loss", None),
+        take_profit_pct=getattr(args, "take_profit", None),
+        max_drawdown_pct=getattr(args, "max_drawdown", None),
     )
 
 
