@@ -1,0 +1,2 @@
+Dive into strategy
+Montecarlo simulation
