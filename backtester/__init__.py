@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from backtester.costs import CostConfig
 from backtester.engine import BacktestResult, run
+from backtester.metrics import MetricsReport, compute
 from backtester.portfolio import PortfolioConfig
 from backtester.risk import RiskConfig
 from backtester.strategy import Strategy
@@ -13,8 +14,10 @@ __all__ = [
     "__version__",
     "BacktestResult",
     "CostConfig",
+    "MetricsReport",
     "PortfolioConfig",
     "RiskConfig",
     "Strategy",
+    "compute",
     "run",
 ]
