@@ -1,13 +1,17 @@
 # Bundled Strategies — Reference
 
-Six ready-to-run strategies plus a blank template. Each is a small `Strategy` subclass — see the [Custom Strategy Guide](../../docs/engine-data-flow.md) for the signal contract.
+Ten ready-to-run strategies plus a blank template. Each is a small `Strategy` subclass — see the [Custom Strategy Guide](../../docs/engine-data-flow.md) for the signal contract.
 
 ## At a glance
 
 | File | Class | Default params | Direction | Family |
 |------|-------|----------------|-----------|--------|
 | `sma_cross.py` | `SMACross` | fast=20, slow=50 | long / short / flat | Trend-following |
+| `trend_following_donchian.py` | `TrendFollowingDonchian` | lookback=50, long_only=True | breakout long / short (optional) | Trend-following |
+| `trend_following_momentum.py` | `TrendFollowingMomentum` | lookback=252, skip=21, long_only=True | sign-of-return | Trend-following |
+| `turtle.py` | `Turtle` | system="S1", long_only=True | breakout long / short (optional) | Trend-following (Turtle) |
 | `momentum.py` | `Momentum` | lookback=252, skip=21, top_n=5 | long / short / flat | Cross-sectional |
+| `pair_trading.py` | `PairTradingZScore` | ticker_a=None, ticker_b=None, lookback=60, entry_z=2.0, exit_z=0.5 | paired long/short | Pair trading |
 | `mean_reversion.py` | `MeanReversionBollinger` | window=20, num_std=2.0 | long / short / flat | Mean reversion |
 | `rsi_2.py` | `RSI2` | rsi_window=2, oversold=10, overbought=90 | long / short / flat | Mean reversion |
 | `buy_and_hold.py` | `BuyAndHold` | (none) | always long | Reference benchmark |
@@ -182,7 +186,213 @@ The classic Connors "RSI(2)" strategy from Connors & Alvarez (2009, "Short Term 
 
 ---
 
-## 5. BuyAndHold — Reference Benchmark
+## 5. TrendFollowingDonchian — Donchian Breakout
+
+**File:** `strategies/trend_following_donchian.py`
+**Class:** `TrendFollowingDonchian(lookback=50, long_only=True)`
+
+### Logic
+
+Compute the rolling N-bar max of `high` and the rolling N-bar min of `low`, both shifted by one bar (so they reference the *prior* N-bar range). Enter long when `close > upper`; if `long_only=False`, also enter short when `close < lower`. Signals are persistent — the strategy holds +1 (or −1) every bar it is in a position; only an opposite-side break exits back to flat.
+
+### Pseudocode
+
+```python
+upper = high.rolling(lookback).max().shift(1)   # yesterday's N-bar high
+lower = low .rolling(lookback).min().shift(1)   # yesterday's N-bar low
+
+state = 0          # 0=flat, +1=long, -1=short
+for each bar:
+    if state == 0 and close > upper: state = +1, signal = +1
+    if state == 0 and close < lower: state = -1, signal = -1   # only if long_only=False
+    if state == +1 and close < lower: state = 0                 # exit long
+    if state == -1 and close > upper: state = 0                 # exit short
+    while state != 0: signal = sign(state)                      # persist
+```
+
+### Data it looks at
+
+- `prices[t]["high"]` and `low` (used for the breakout levels) plus `close` (trigger)
+- Rolling window of 50 days by default
+- Per-ticker; no cross-sectional comparison
+
+### Rationale
+
+The classic "turtle" breakout popularized by Richard Dennis in the 1980s. The bet: trends persist long enough that being early on a breakout is rewarded; the opposite-side break acts as a stop-loss and exits the trend efficiently. Symmetric long/short ("dual-turtle") is the textbook form, but the bundled default is long-only because equity shorts carry borrow costs that pure backtests understate.
+
+### When to use
+
+- Markets with sustained trends (FX, commodities, large-cap sector ETFs)
+- `lookback=20` is faster but choppier; `lookback=50` is closer to the original Turtle
+- Pair with vol- or ATR-based position sizing (already supported by `PortfolioConfig`)
+- Avoid on range-bound instruments — pure trend strategies lose money to false breakouts there
+
+---
+
+## 6. TrendFollowingMomentum — Sign of Trailing Return
+
+**File:** `strategies/trend_following_momentum.py`
+**Class:** `TrendFollowingMomentum(lookback=252, skip=21, long_only=True)`
+
+### Logic
+
+Compute the trailing return over a fixed window `[close.shift(skip+lookback), close.shift(skip)]` — i.e., the past `lookback` days *excluding* the most recent `skip` days. Signal is the sign of that return: +1 if positive, 0 (or −1 if `long_only=False`) if non-positive. No explicit state machine — the engine targets the current signal value continuously.
+
+### Pseudocode
+
+```python
+ret = close.shift(skip) / close.shift(skip + lookback) - 1.0
+
+signal =  1 if ret >  0                # long_only=True
+       = -1 if ret <  0                # only if long_only=False
+       =  0 otherwise (NaN or zero)
+```
+
+### Data it looks at
+
+- `prices[t]["close"]` per ticker
+- Total window: `lookback + skip` trading days (default 273 ≈ 13 months)
+- Per-ticker; no cross-sectional comparison
+
+### Rationale
+
+Time-series momentum ("what's been going up keeps going up") is the per-ticker counterpart to cross-sectional momentum (`Momentum`). Moskowitz & Pedersen (2013, "Time Series Momentum") showed it works across asset classes — FX, equity index, commodity, and bond futures. The **skip** parameter is critical: Jegadeesh & Titman's short-term reversal effect means the most recent month tends to revert, hurting raw momentum. `skip=21` (one month) is the empirical sweet spot; `skip=0` is closer to "pure" trailing return.
+
+Unlike `Momentum`, this strategy treats each ticker independently — there's no cross-sectional ranking, so it scales naturally to a single-instrument use case.
+
+### When to use
+
+- Liquid futures or ETFs across a broad universe (works with multi-name OR single-name)
+- Long horizons — `lookback=252` is monthly-scale; signals fire sparsely
+- Combine long-only mode with a quality/value filter in real deployment; long/short mode requires borrowable instruments
+- `long_only=False` is appropriate only when underlying is borrowable and shorts are cost-effective (futures, liquid ETFs)
+
+---
+
+## 7. Turtle — Canonical Turtle System 1 / System 2
+
+**File:** `strategies/turtle.py`
+**Class:** `Turtle(system="S1", long_only=True)`
+
+### Logic
+
+Implements the breakout-only core of the original 1980s Turtle Trading System. Distinct from `TrendFollowingDonchian` in one key way: it uses **separate entry and exit lookbacks**, with the exit lookback strictly shorter than the entry lookback.
+
+- **System 1** (`entry_lookback=20`, `exit_lookback=10`): fast, responsive — many signals.
+- **System 2** (`entry_lookback=55`, `exit_lookback=20`): slow, smoother — fewer but higher-conviction signals.
+
+Long-only by default; pass `long_only=False` for symmetric long/short on the same breakouts.
+
+### Pseudocode
+
+```python
+upper_entry = high.rolling(entry_lookback).max().shift(1)   # yesterday's N-bar high
+lower_exit  = low .rolling(exit_lookback ).min().shift(1)   # yesterday's M-bar low
+
+state = 0   # 0=flat, +1=long
+for each bar:
+    if state == 0 and close > upper_entry: state = +1, signal = +1
+    if state == +1 and close < lower_exit: state = 0           # exit
+    while state == +1: signal = +1                              # persist
+```
+
+### Data it looks at
+
+- `prices[t]["high"]` and `low` (for breakout / exit levels) plus `close` (trigger)
+- Rolling windows: System 1 uses 20 and 10 bars; System 2 uses 55 and 20 bars
+- Per-ticker; no cross-sectional comparison
+
+### Rationale
+
+The Turtle Trader rules were taught by Richard Dennis to a group of students in 1983 as an experiment to test the thesis that great trading could be taught rather than being innate. The breakout framework was the canonical systematic trend-following system of the era — long entry on a long-period high, faster exit on a long-period low, long-only.
+
+The separate entry/exit lookbacks are the defining feature: once a position is established, it runs until *anything* meaningful happens, but is exited on a much tighter reversal — preventing the position from bleeding through choppy consolidations. The two-system structure (S1 aggressive, S2 conservative) was the Turtles' diversification — adding them in parallel reduces whipsaw.
+
+### When to use
+
+- Liquid futures or ETFs (the original was commodities; the long-only constraint reflects that)
+- For true Turtle-style deployment, run S1 and S2 in parallel (each as a separate backtest) and combine — the original Turtles ran both systems simultaneously and held the overlapping trades
+- This bundled version is the **breakout core** only — the original also had ATR-based unit sizing, pyramiding (adding to winners), and stop levels. Those are layered on top, not part of this strategy.
+- Pair with the framework's position sizing (`vol_target` or `fixed_fractional`) to mirror the original's vol-normalized bet sizing
+
+---
+
+## 8. PairTradingZScore — Paired Long/Short on Ratio Z-Score
+
+**File:** `strategies/pair_trading.py`
+**Class:** `PairTradingZScore(ticker_a=None, ticker_b=None, lookback=60, entry_z=2.0, exit_z=0.5)`
+
+### Logic
+
+The strategy trades a *single hardcoded pair*: compute `ratio = prices[ticker_a].close / prices[ticker_b].close`, then a rolling z-score against the ratio's recent mean and std. Enter a balanced long/short position when `z` crosses `±entry_z`:
+- `z ≤ -entry_z` → **long A / short B** (the ratio is unusually low — bet on reversion up)
+- `z ≥ +entry_z` → **short A / long B**
+- Return to flat when `z` reverts to within `[-exit_z, +exit_z]` of zero.
+
+State machine persists the position every bar it's held; entry uses the same threshold on both sides (`±entry_z`), exit uses a tighter band (`±exit_z`) to define "reverted enough".
+
+### Pseudocode
+
+```python
+ratio = close_a / close_b
+mean  = ratio.rolling(lookback).mean()
+std   = ratio.rolling(lookback).std()
+z     = (ratio - mean) / std
+
+state = 0                # 0=flat, +1=long pair, -1=short pair
+for each bar:
+    z_t = z[t]
+    if state == 0:
+        if z_t <= -entry_z: state = +1
+        if z_t >= +entry_z: state = -1
+    elif state == +1 and z_t >= -exit_z: state = 0
+    elif state == -1 and z_t <= +exit_z: state = 0
+    signal_a = +1, signal_b = -1   if state == +1
+    signal_a = -1, signal_b = +1   if state == -1
+    otherwise                      signals are 0
+```
+
+### Data it looks at
+
+- `prices[ticker_a]["close"]` AND `prices[ticker_b]["close"]` — both required
+- All other tickers in the universe get `0` signals (not traded)
+- Rolling window of 60 bars; both entry (2.0) and exit (0.5) z-score thresholds exposed
+
+### Rationale
+
+The classic statistical-arbitrage / pairs-trading idea (Gatev, Goetzmann, Rouwenhorst 2006): two cointegrated instruments drift around a stable equilibrium spread; large deviations from that equilibrium are likely to revert. The framework expresses the pair as opposing `+1 / -1` signals on the two tickers — the existing `compute_weights` (`backtester/portfolio.py:35`) leaves balanced long/short rows untouched, so each leg gets ~half the gross budget by default.
+
+**Important caveat:** this is the price-ratio variant. The spread is `A − β·B` rather than `A / B` for hedge-ratio-adjusted pair trading. If `A` and `B` are very different in scale or have a non-trivial cointegration slope, the simple ratio can drift over time and produce noisy z-scores. Use `lookback` long enough for the ratio's mean to be stable.
+
+**CLI usage:** `ticker_a` and `ticker_b` default to `None` — when both are omitted, the strategy picks the first two tickers from `--tickers` (in the order you passed them). This makes the CLI command intuitive:
+
+```bash
+python -m backtester run \
+    --strategy strategies/pair_trading.py \
+    --tickers XOM,CVX \
+    --start 2022-01-01 --end 2022-12-31
+```
+
+To target specific legs of a larger universe, pass them explicitly:
+
+```bash
+python -m backtester run \
+    --strategy strategies/pair_trading.py \
+    --strategy-params ticker_a=KO ticker_b=PEP \
+    --tickers AAPL,KO,PEP,MSFT \
+    --start 2022-01-01 --end 2022-12-31
+```
+
+### When to use
+
+- Two instruments with a known, stable equilibrium relationship (e.g., ETF pairs like `SPY/IVV`, `KO/PEP`, two co-moving equities in the same sector)
+- Both legs must be liquid and borrowable (the short leg accumulates borrow cost)
+- Combine with a cointegration test (Engle-Granger) out-of-sample to validate the pair before deploying
+- Risk: the pair can break (e.g., during a merger, de-listing, or fundamental shift) — pair-loss events are notoriously tail-heavy
+
+---
+
+## 9. BuyAndHold — Reference Benchmark
 
 **File:** `strategies/buy_and_hold.py`
 **Class:** `BuyAndHold()`
@@ -217,7 +427,7 @@ In production-grade reports, use SPY as the buy-and-hold benchmark (not "buy-and
 
 ---
 
-## 6. SPYBenchmark — SPY-Only Reference
+## 10. SPYBenchmark — SPY-Only Reference
 
 **File:** `strategies/spy_benchmark.py`
 **Class:** `SPYBenchmark()`
@@ -251,7 +461,7 @@ The metrics module pairs this with `get_benchmark_prices("SPY")` to compute alph
 
 ---
 
-## 7. `_template.py` — Starter Template
+## 11. `_template.py` — Starter Template
 
 **File:** `strategies/_template.py`
 **Class:** `MyStrategy(Strategy)`
@@ -284,10 +494,11 @@ class MyStrategy(Strategy):
 
 | Market regime | First choice | Why |
 |---|---|---|
-| Sustained trends (FX, commodities, crypto) | `SMACross` or `Momentum` | Capture long moves, fade noise |
+| Sustained trends (FX, commodities, crypto) | `SMACross`, `TrendFollowingDonchian`, `TrendFollowingMomentum`, or `Turtle` | Capture long moves, fade noise |
 | Range-bound / oscillating | `MeanReversionBollinger` or `RSI2` | Fade extremes, harvest reversion |
 | Broad equity universe (10+ names) | `Momentum` | Cross-sectional ranking extracts relative signal |
-| Single instrument | `SMACross` or `RSI2` | Cross-sectional needs a universe |
+| Single instrument | `SMACross`, `TrendFollowingDonchian`, or `RSI2` | Cross-sectional needs a universe |
+| Cointegrated pair (2 instruments with stable spread) | `PairTradingZScore` | Trade the spread instead of absolute direction |
 | Reporting baseline | `SPYBenchmark` + buy-and-hold | Always compare to the market |
 
 In practice, most quant shops blend multiple families — a trend-following sleeve for diversification against a mean-reversion sleeve, or a momentum overlay on top of a value/growth filter. The bundled strategies are educational scaffolds; production deployment typically combines them with risk overlays (the framework's `RiskConfig` provides stop-loss, take-profit, max-drawdown halt).
